@@ -1,6 +1,6 @@
 [project]
 name = "bumang_fanyi"
-version = "2.2.0"
+version = "2.4.0"
 description = "极简多语言翻译：在线快速翻译 + 本地 AI 离线翻译，双引擎一键切换"
 readme = "README.md"
 requires-python = ">=3.10"

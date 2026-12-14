@@ -24,8 +24,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCursor, QTextCursor
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget, QHBoxLayout
 
 from xsideui import (IconName, XButtonVariant, XCard, XColor, XComboBox,
@@ -108,6 +109,105 @@ def resolve_model_path(api_base, script_dir):
 
 
 # --------------------------------------------------------------------------
+# 单实例与参数转发（runtime.concurrency = "forward"）
+#
+# 盒子对 forward 只做一件事：不拦截，照样起新进程、把参数 JSON 的路径交给它。
+# 转发得脚本自己做 —— 第二个进程连不上已有实例的命名管道，才升级为第一个实例。
+# 顺序不能反：先尝试转发，再 removeServer / listen，否则会把已有实例的服务名删掉。
+# --------------------------------------------------------------------------
+
+SERVER_NAME = 'bms-fanyi-cdc0842f-d628-4395-a644-b7ace9b012b0'
+
+
+def forward_payload(text, attempts=3):
+    """把本次参数交给已在运行的实例；没人监听就返回 False。"""
+    message = (text or '{}').encode('utf-8')
+    sock = QLocalSocket()
+    for _ in range(attempts):
+        sock.connectToServer(SERVER_NAME)
+        if sock.waitForConnected(300):
+            sock.write(message)
+            sock.flush()
+            sock.waitForBytesWritten(1000)
+            sock.disconnectFromServer()
+            return True
+        QThread.msleep(100)
+    return False
+
+
+def _start_server(window, payload_text):
+    """成为第一个实例后占用管道名，接收后续实例转发进来的参数。
+
+    抢名字失败说明另一个实例刚起来：把本次参数转给它，返回 None 让调用方退出。
+    """
+    QLocalServer.removeServer(SERVER_NAME)
+    server = QLocalServer(window)
+    if not server.listen(SERVER_NAME):
+        if forward_payload(payload_text):
+            return None
+    server.newConnection.connect(lambda: _drain_connections(server, window))
+    return server
+
+
+class _ForwardLink(QObject):
+    """一条转发连接：攒齐整段 JSON 再交给窗口。
+
+    第二个进程写完就退出，数据可能比 readyRead 信号先到、也可能被拆成几段，
+    所以既在 readyRead 时增量读，也在断开时把剩下的收完再判定。
+    """
+
+    def __init__(self, sock, window):
+        super().__init__(sock)  # 挂在 socket 上，socket 释放时一起走
+        self._sock = sock
+        self._window = window
+        self._buf = b''
+        self._closed = False
+        sock.readyRead.connect(self._read)
+        sock.disconnected.connect(self._close)
+        if sock.bytesAvailable():
+            self._read()  # 数据比信号先到的情况，补读一次
+
+    def _read(self):
+        # 断开后 socket 可能已经没了，读失败就当读完了
+        try:
+            self._buf += bytes(self._sock.readAll())
+        except RuntimeError:
+            return
+        self._deliver(complete_only=True)
+
+    def _close(self):
+        if self._closed:  # disconnected 可能触发两次
+            return
+        self._closed = True
+        try:
+            self._buf += bytes(self._sock.readAll())
+            self._deliver(complete_only=False)
+            self._sock.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _deliver(self, complete_only):
+        if not self._buf:
+            return
+        text = self._buf.decode('utf-8', 'replace')
+        if complete_only:
+            try:
+                json.loads(text)
+            except Exception:
+                return  # 还没收全，等下一段
+        self._buf = b''
+        if text.strip():
+            self._window.apply_forwarded(text)
+
+
+def _drain_connections(server, window):
+    while server.hasPendingConnections():
+        sock = server.nextPendingConnection()
+        if sock is not None:
+            _ForwardLink(sock, window)
+
+
+# --------------------------------------------------------------------------
 # 节点模式（被其他脚本通过 /api/link 调用）
 #
 # 契约：盒子把参数 JSON 的路径塞进 argv[1]，其中 environment.invoke_mode
@@ -118,18 +218,35 @@ def resolve_model_path(api_base, script_dir):
 # 节点路径完全不碰 Qt 窗口 —— 这跟 offline 引擎的「零 GUI 依赖」是配套的。
 # --------------------------------------------------------------------------
 
-def read_payload():
-    """读盒子塞在 argv[1] 的参数 JSON；拿不到就返回空字典。"""
+def _read_payload_text():
+    """读盒子塞在 argv[1] 的参数 JSON 原文；拿不到就返回空串。
+
+    forward 场景下必须转发「内容」而不是路径：盒子会在本进程退出后清理临时 JSON，
+    已有实例再去读那个路径就什么都没有了。
+    """
     if len(sys.argv) <= 1:
-        return {}
+        return ''
     path = Path(sys.argv[1])
-    if not path.exists():
+    if not path.is_file():
+        return ''
+    try:
+        return path.read_text(encoding='utf-8')
+    except Exception:
+        return ''
+
+
+def _parse_payload(text):
+    if not text:
         return {}
     try:
-        with open(path, 'r', encoding='utf-8') as f:
-            return json.load(f)
+        return json.loads(text)
     except Exception:
         return {}
+
+
+def read_payload():
+    """读盒子塞在 argv[1] 的参数 JSON；拿不到就返回空字典。"""
+    return _parse_payload(_read_payload_text())
 
 
 def write_envelope(output_json, body):
@@ -326,6 +443,7 @@ class FanYi(XWidget):
         self._offline = None
         self._pending_text = None  # 离线模型未就绪时暂存的原文
         self._skip_lang_change = False
+        self._closing = False  # 关闭流程已启动（窗口已隐藏，正在收尾）
 
         self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
@@ -445,15 +563,29 @@ class FanYi(XWidget):
         """
         payload = self._payload
         env = payload.get('environment') or {}
-        data = payload.get('data') or {}
 
         self._model_path = resolve_model_path(env.get('api_base'), env.get('script_dir'))
+        self._apply_payload(payload)
 
+    def _apply_payload(self, payload):
+        """把 payload 里的待译文本灌进输入框并立刻翻译。"""
+        data = payload.get('data') or {}
         texts = data.get('translate_text') or []
         if texts and texts[0]:
             self.input.setPlainText(texts[0])
             self._debounce_timer.stop()
             QTimer.singleShot(0, self.translate)
+
+    def apply_forwarded(self, text):
+        """第二个实例转发进来的参数：更新当前窗口，不另开窗口。
+
+        窗口可能被最小化或在别的窗口后面，先提到前面再灌文本。
+        """
+        self._payload = _parse_payload(text)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self._apply_payload(self._payload)
 
     # ---------------- 输入 / 语言 ----------------
 
@@ -854,18 +986,37 @@ class FanYi(XWidget):
     # ---------------- 收尾 ----------------
 
     def closeEvent(self, event):
-        self._debounce_timer.stop()
-        self._poll_timer.stop()
-        self._status_timer.stop()
-        self._cancel_inflight()
-        if self._offline is not None:
-            self._offline.stop(timeout=3.0)
-            self._offline = None
-        super().closeEvent(event)
+        """关窗：先把窗口藏起来，再收尾。
+
+        离线子进程 stop() 要 join(3s) 再 terminate()，同步做的话用户点了关闭
+        会看到窗口僵在原地好几秒。所以立刻 hide，收尾丢到下一轮事件循环 ——
+        窗口已经消失，阻塞谁也看不见。窗口先不真关（event.ignore），
+        收尾结束再显式 quit，避免事件循环提前退出把子进程留在原地。
+        """
+        event.ignore()
+        self.hide()
+        if self._closing:
+            return
+        self._closing = True
+        QTimer.singleShot(0, self._shutdown)
+
+    def _shutdown(self):
+        """窗口已隐藏，把定时器、线程、子进程收干净后退出。"""
+        try:
+            self._debounce_timer.stop()
+            self._poll_timer.stop()
+            self._status_timer.stop()
+            self._cancel_inflight()
+            if self._offline is not None:
+                self._offline.stop(timeout=3.0)
+                self._offline = None
+        finally:
+            QApplication.quit()  # 事件循环结束，进程随后退出
 
 
 def main():
-    payload = read_payload()
+    payload_text = _read_payload_text()
+    payload = _parse_payload(payload_text)
 
     # 被其他脚本联动调用 -> 无人值守跑完写信封，绝不创建窗口
     if (payload.get('environment') or {}).get('invoke_mode') == 'node':
@@ -875,8 +1026,15 @@ def main():
     if sys.platform == 'win32':
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
             '瞎忙软件开发工作室.不忙翻译.不忙翻译.v2.2.0')
+
+    # 已有窗口在跑 -> 新文本交给它，本进程直接退出（forward 下盒子不会拦第二次触发）
+    if forward_payload(payload_text):
+        return 0
+
     demo = FanYi(payload)
     demo.show()
+    if _start_server(demo, payload_text) is None:
+        return 0
     return app.exec()
 
 

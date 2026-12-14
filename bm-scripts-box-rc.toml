@@ -1,8 +1,8 @@
 [bmscriptsbox.info]
 id = "cdc0842f-d628-4395-a644-b7ace9b012b0"
 name = "不忙翻译"
-desc = "多语言翻译工具 | 支持在线接口和本地 AI 离线翻译双引擎,中英互译,支持在线 21 种 / 离线 38 种语言，兼容不忙脚本盒子，复制文本双击 Ctrl+C 直接出译文, 免登录、断网也能翻译"
-version = "2.2.0"
+desc = "多语言翻译工具 | 支持在线接口和本地 AI 离线翻译双引擎,中英互译,支持在线 21 种 / 离线 38 种语言，兼容不忙盒子，复制文本双击 Ctrl+C 直接出译文、断网也能翻译"
+version = "2.4.1"
 icon = "./images/fanyi.png"
 
 [bmscriptsbox.runtime]
@@ -10,6 +10,8 @@ language = "python"
 language_version = ">=3.10"
 entry = "main.py"
 terminal = "never"
+# 常驻 GUI：窗口开着时再次触发不拒绝，由脚本自己把新文本转发给已有窗口
+concurrency = "forward"
 
 [[bmscriptsbox.inputs]]
 name = "translate_text"
@@ -59,6 +61,15 @@ description = "目标语言；两个引擎支持范围不同，指定语言不�
 
 [bmscriptsbox.triggers.quick_copy]
 enabled = true
+
+# 搜索框输入/粘贴文本时推荐本脚本；搜索内容写进 translate_text（data 段）
+[bmscriptsbox.triggers.search]
+enabled = true
+
+[[bmscriptsbox.triggers.search.match]]
+kind = "text"
+min_length = 2
+weight = 10
 
 # 作为节点被其他脚本通过 /api/link 调用（invoke_mode == "node" 时无声跑完并回传信封）
 [bmscriptsbox.node]
